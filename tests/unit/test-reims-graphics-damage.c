@@ -232,6 +232,27 @@ static void test_random(void)
     }
 }
 
+/*
+ * A read is skipped only while the serial is the last good read's, counts
+ * the display's changes, and that read is recent.
+ */
+static void test_read_skipped(void)
+{
+    /* The same serial, 99 ms on: skipped; at 100 ms it is read. */
+    g_assert_true(reims_graphics_read_skipped(true, 7, 1000, 7, 1000, 100));
+    g_assert_true(reims_graphics_read_skipped(true, 7, 1000, 7, 1099, 100));
+    g_assert_false(reims_graphics_read_skipped(true, 7, 1000, 7, 1100, 100));
+    /* A present moved the serial. */
+    g_assert_false(reims_graphics_read_skipped(true, 7, 1000, 9, 1001, 100));
+    /* The scanout: its changes are not counted. */
+    g_assert_false(reims_graphics_read_skipped(true, 0, 1000, 0, 1001, 100));
+    /* No read yet, or the last one failed. */
+    g_assert_false(reims_graphics_read_skipped(false, 7, 1000, 7, 1001, 100));
+    g_assert_false(reims_graphics_read_skipped(false, 0, 0, 0, 0, 100));
+    /* The clock went back. */
+    g_assert_false(reims_graphics_read_skipped(true, 7, 1000, 7, 999, 100));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -243,5 +264,6 @@ int main(int argc, char **argv)
                     test_rows_of_a_band);
     g_test_add_func("/reims-graphics-damage/small", test_small);
     g_test_add_func("/reims-graphics-damage/random", test_random);
+    g_test_add_func("/reims-graphics-damage/read-skipped", test_read_skipped);
     return g_test_run();
 }

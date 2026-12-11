@@ -260,6 +260,10 @@ typedef struct ReimsGraphicsHead {
     bool read_late;         /* it ran past REIMS_GRAPHICS_PCI_READ_LATE_MS */
     QEMUTimer *read_bound;  /* fires that long after a read starts */
     DisplaySurface *surface; /* the console's, which the reads fill */
+    /* WSM (local): the last read that ended well (SAME_SERIAL_READ_MS). */
+    bool read_serial_known; /* it ended with RVG_OK, and no read failed since */
+    uint64_t read_serial;   /* the display's serial taken before it */
+    int64_t read_ms;        /* when it started, on QEMU_CLOCK_REALTIME */
     uint8_t *pixels;        /* the last read's buffer, kept for the next */
     size_t pixels_length;
 } ReimsGraphicsHead;
@@ -276,6 +280,20 @@ typedef struct ReimsGraphicsHead {
 #define REIMS_GRAPHICS_PCI_KICK_DELAY_MS 2
 /* WSM (local): 4 ms, under a 120 Hz guest's 8.3 ms between presents. */
 #define REIMS_GRAPHICS_PCI_KICK_SPACING_MS 4
+/*
+ * WSM (local): how long a display whose serial has not moved goes unread.
+ * Every interrupt of the device asks for a read (KICK_DELAY), its VBLANKs
+ * among them, which the guest's framebuffers leave on: with a VNC client
+ * connected, a display that showed the same frame was read at its refresh
+ * rate, 120 times a second at 120 Hz, each read a draw on the GPU, a
+ * read-back of the whole frame behind the guest's GPU work, and a compare
+ * of it. The library counts the presents a display shows
+ * (rvg_graphics_device_display_serial_at), so a read is skipped while the
+ * count is the last read's. The count leaves out the display's mode, and a
+ * guest that drew into the surface it shows without presenting it would not
+ * move it: a read still runs this often whatever the count.
+ */
+#define REIMS_GRAPHICS_PCI_SAME_SERIAL_READ_MS 100
 
 struct ReimsGraphicsPCIState {
     PCIDevice parent_obj;
@@ -2451,6 +2469,9 @@ typedef struct ReimsGraphicsReadJob {
     bool changed;
     bool whole;
     ReimsGraphicsDamageBand *bands;
+    /* WSM (local): the display's serial and the time, before the read. */
+    uint64_t serial;
+    int64_t started_ms;
 } ReimsGraphicsReadJob;
 
 /*
@@ -2558,6 +2579,9 @@ static void reims_graphics_pci_read_done_bh(void *opaque)
     assert(bql_locked());
     head->reading = false;
     head->read_late = false;
+    head->read_serial_known = job->status == RVG_OK;
+    head->read_serial = job->serial;
+    head->read_ms = job->started_ms;
     if (head->read_bound) {
         timer_del(head->read_bound);
     }
@@ -2674,6 +2698,8 @@ static bool reims_graphics_pci_gfx_update(void *opaque)
     ReimsGraphicsHead *head = opaque;
     ReimsGraphicsPCIState *s = head->s;
     ReimsGraphicsReadJob *job;
+    uint64_t serial;
+    int64_t now;
 
     assert(bql_locked());
     if (head->reading) {
@@ -2682,12 +2708,26 @@ static bool reims_graphics_pci_gfx_update(void *opaque)
     if (!s->device || !s->pool) {
         return true;
     }
+    /*
+     * WSM (local): the serial is taken before the read, so a present shown
+     * while the read runs moves it past the read's, and is read next. The
+     * console shows the last read's frame: the update is done.
+     */
+    now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    serial = rvg_graphics_device_display_serial_at(s->device, head->index);
+    if (reims_graphics_read_skipped(head->read_serial_known,
+                                    head->read_serial, head->read_ms,
+                                    serial, now,
+                                    REIMS_GRAPHICS_PCI_SAME_SERIAL_READ_MS)) {
+        return true;
+    }
     head->reading = true;
-    timer_mod(head->read_bound, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
-                                REIMS_GRAPHICS_PCI_READ_LATE_MS);
+    timer_mod(head->read_bound, now + REIMS_GRAPHICS_PCI_READ_LATE_MS);
     job = g_new0(ReimsGraphicsReadJob, 1);
     job->head = head;
     job->device = s->device;
+    job->serial = serial;
+    job->started_ms = now;
     job->pixels = head->pixels;
     job->length = head->pixels_length;
     head->pixels = NULL;

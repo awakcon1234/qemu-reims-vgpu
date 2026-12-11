@@ -85,7 +85,16 @@ void buffer_shrink(Buffer *buffer)
         buffer_adj_size(buffer, buffer_get_avg_size(buffer));
     }
 
-    buffer_adj_size(buffer, 0);
+    /*
+     * WSM (local): no buffer_adj_size(buffer, 0) here. It cut the buffer to
+     * what it holds at every call, whatever the average above said, so a VNC
+     * client's output buffer went back to 4 KiB each time an update had been
+     * written out, and the next update grew it again by doubling, on new
+     * pages each time. With a client taking raw updates that was one page
+     * fault of QEMU's for every 4 KiB sent: 23,500 a second at 80 MB/s, and
+     * 46,200 with a second client (measured on a Windows host, where the C
+     * library maps and unmaps blocks this large one by one).
+     */
 }
 
 void buffer_reserve(Buffer *buffer, size_t len)

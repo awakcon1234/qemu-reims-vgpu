@@ -79,6 +79,7 @@ static bool whpx_get_reg_optional(CPUState *cpu, WHV_REGISTER_NAME reg,
 
 static bool is_modern_os = true;
 static bool whpx_msr_exits_available = true;
+static bool whpx_forward_startup_ipis;
 
 static const WHV_REGISTER_NAME whpx_register_names[] = {
 
@@ -1942,6 +1943,7 @@ HRESULT whpx_set_exception_exit_bitmap(UINT64 exceptions)
     memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
     prop.ExtendedVmExits.X64MsrExit = 1;
     prop.ExtendedVmExits.X64CpuidExit = 1;
+    prop.ExtendedVmExits.X64ApicInitSipiExitTrap = whpx_forward_startup_ipis;
 
     if (exceptions != 0 || whpx_get_default_exceptions() != 0) {
         prop.ExtendedVmExits.ExceptionExit = 1;
@@ -2653,6 +2655,53 @@ static void whpx_inject_exceptions(CPUState* cpu)
     }
 }
 
+/* On Win10, a guest INIT/SIPI may leave a previously halted AP parked.
+ * Route just these boot-time interrupts through the WHP injection API. */
+static HRESULT whpx_forward_startup_ipi(CPUState *cpu, uint64_t icr)
+{
+    unsigned int shorthand = (icr >> APIC_ICR_DEST_SHORT_SHIFT) & 3;
+    WHV_INTERRUPT_CONTROL ipi = {
+        .Type = (icr & APIC_ICR_DELIV_MOD) >> APIC_ICR_DELIV_MOD_SHIFT,
+        .DestinationMode = !!(icr & APIC_ICR_DEST_MOD),
+        .TriggerMode = !!(icr & APIC_ICR_TRIGGER_MOD),
+        .Vector = icr & 0xff,
+    };
+    HRESULT hr;
+
+    /* INIT level deassert synchronizes arbitration IDs, without a reset. */
+    if (ipi.Type == WHvX64InterruptTypeInit && ipi.TriggerMode &&
+        !(icr & APIC_ICR_LEVEL)) {
+        return S_OK;
+    }
+    if (!shorthand) {
+        WHV_REGISTER_VALUE base = {};
+        WHV_REGISTER_NAME name = WHvX64RegisterApicBase;
+        hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
+            whpx_global.partition, cpu->cpu_index, &name, 1, &base);
+        if (FAILED(hr)) {
+            return hr;
+        }
+        ipi.Destination = (base.Reg64 & MSR_IA32_APICBASE_EXTD)
+                          ? (icr >> 32) : (icr >> 56);
+        return whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
+                                                &ipi, sizeof(ipi));
+    }
+    ipi.DestinationMode = WHvX64InterruptDestinationModePhysical;
+    for (uint32_t i = 0; i <= max_vcpu_index; i++) {
+        if ((shorthand == 1 && i != cpu->cpu_index) ||
+            (shorthand == 3 && i == cpu->cpu_index)) {
+            continue;
+        }
+        ipi.Destination = i;
+        hr = whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
+                                              &ipi, sizeof(ipi));
+        if (FAILED(hr)) {
+            return hr;
+        }
+    }
+    return S_OK;
+}
+
 int whpx_vcpu_run(CPUState *cpu)
 {
     HRESULT hr;
@@ -2789,6 +2838,14 @@ int whpx_vcpu_run(CPUState *cpu)
             ret = 0;
             break;
 
+        case WHvRunVpExitReasonX64ApicInitSipiTrap:
+            hr = whpx_forward_startup_ipi(cpu, vcpu->exit_ctx.ApicInitSipi.ApicIcr);
+            ret = 0;
+            if (FAILED(hr)) {
+                error_report("WHPX: failed to forward startup IPI, hr=%08lx", hr);
+                ret = -1;
+            }
+            break;
         case WHvRunVpExitReasonX64ApicEoi:
             assert(whpx_irqchip_in_kernel());
             ioapic_eoi_broadcast(vcpu->exit_ctx.ApicEoi.InterruptVector);
@@ -4006,6 +4063,12 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
      * We do not want to intercept any exceptions from the guest,
      * until we actually start debugging with gdb.
      */
+    if (whpx_is_legacy_os() && whpx_irqchip_in_kernel() && ms->smp.max_cpus > 1) {
+        WHV_EXTENDED_VM_EXITS exits = {};
+        hr = whp_dispatch.WHvGetCapability(WHvCapabilityCodeExtendedVmExits,
+                                           &exits, sizeof(exits), &whpx_cap_size);
+        whpx_forward_startup_ipis = SUCCEEDED(hr) && exits.X64ApicInitSipiExitTrap;
+    }
     whpx->exception_exit_bitmap = -1;
     hr = whpx_set_exception_exit_bitmap(0);
 

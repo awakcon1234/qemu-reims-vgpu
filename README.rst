@@ -2,6 +2,16 @@
 QEMU README
 ===========
 
+.. note::
+
+   **WSM's maintained version.** This is the QEMU that `WSM
+   <https://github.com/awakcon1234/wsm>`__ runs, based on reims-vgpu's QEMU
+   (`steelbrain/qemu-reims-vgpu <https://github.com/steelbrain/qemu-reims-vgpu>`__)
+   with WSM's patches on top (branch ``wsm``). WSM's reims-vgpu is
+   `awakcon1234/reims-vgpu <https://github.com/awakcon1234/reims-vgpu>`__ and
+   its metal2vulkan `awakcon1234/metal2vulkan
+   <https://github.com/awakcon1234/metal2vulkan>`__ (branch ``wsm``).
+
 QEMU is a generic and open source machine & userspace emulator and
 virtualizer.
 

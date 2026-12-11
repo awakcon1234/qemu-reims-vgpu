@@ -3301,10 +3301,12 @@ static void vnc_refresh(DisplayChangeListener *dcl)
     }
 
     if (has_dirty && rects) {
-        vd->dcl.update_interval /= 2;
-        if (vd->dcl.update_interval < VNC_REFRESH_INTERVAL_BASE) {
-            vd->dcl.update_interval = VNC_REFRESH_INTERVAL_BASE;
-        }
+        /*
+         * WSM (local): straight back to the base interval. Halving it from
+         * the idle 100 ms left the frames after the first change of a quiet
+         * screen (a key's echo, a menu opening) 50 and 25 ms apart.
+         */
+        vd->dcl.update_interval = VNC_REFRESH_INTERVAL_BASE;
     } else {
         vd->dcl.update_interval += VNC_REFRESH_INTERVAL_INC;
         if (vd->dcl.update_interval > VNC_REFRESH_INTERVAL_MAX) {

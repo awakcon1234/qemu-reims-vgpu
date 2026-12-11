@@ -651,6 +651,15 @@ void qemu_console_register_listener(QemuConsole *con,
     vt100_update_cursor();
 }
 
+void qemu_display_refresh_now(void)
+{
+    DisplayState *ds = display_state;
+
+    if (ds && ds->gui_timer && !ds->refreshing) {
+        timer_mod(ds->gui_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
+    }
+}
+
 void qemu_console_listener_set_refresh(DisplayChangeListener *dcl,
                                        uint64_t interval)
 {

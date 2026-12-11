@@ -277,6 +277,11 @@ DisplayState *init_displaystate(void);
 void qemu_console_register_listener(QemuConsole *con,
                                     DisplayChangeListener *dcl,
                                     const DisplayChangeListenerOps *ops);
+/*
+ * WSM (local): run the display refresh now instead of at the listeners'
+ * next interval (a device that knows its display changed). Main loop only.
+ */
+void qemu_display_refresh_now(void);
 void qemu_console_listener_set_refresh(DisplayChangeListener *dcl,
                                        uint64_t interval);
 void qemu_console_unregister_listener(DisplayChangeListener *dcl);

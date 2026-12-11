@@ -2537,11 +2537,32 @@ static void reims_graphics_pci_kick(void *opaque)
 
 static void reims_graphics_pci_read_done_bh(void *opaque);
 
+/*
+ * WSM (local): one read of the job's display into its buffer, and into
+ * export slot `slot` too where `exporting` (*exported says whether it did).
+ */
+static RvgStatus reims_graphics_pci_read_once(ReimsGraphicsReadJob *job,
+                                              bool exporting, uint32_t slot,
+                                              bool *exported)
+{
+    *exported = false;
+    if (exporting) {
+        return rvg_graphics_device_read_display_export_at(
+            job->device, job->head->index, slot, job->pixels, job->length,
+            &job->width, &job->height, exported);
+    }
+    return rvg_graphics_device_read_display_at(job->device, job->head->index,
+                                               job->pixels, job->length,
+                                               &job->width, &job->height);
+}
+
 static int reims_graphics_pci_do_read(void *opaque)
 {
     ReimsGraphicsReadJob *job = opaque;
     ReimsGraphicsHead *head = job->head;
     ReimsGraphicsPCIState *s = head->s;
+    bool exporting, exported = false;
+    uint32_t slot = 0;
 
     /*
      * This runs on a pool thread, not under the BQL: the read waits for its
@@ -2549,26 +2570,32 @@ static int reims_graphics_pci_do_read(void *opaque)
      * so a buffer too small for the mode is made its size, and the read runs
      * once more.
      */
-    job->status = rvg_graphics_device_read_display_at(job->device, head->index,
-                                                      job->pixels, job->length,
-                                                      &job->width,
-                                                      &job->height);
+    /*
+     * WSM (local): where a consumer of the frames in shared memory takes them
+     * on the GPU, the read copies the frame into one of its textures too.
+     */
+    exporting = reims_frame_shm_export_begin(head->frame_shm, job->device,
+                                             head->index, &slot);
+    job->status = reims_graphics_pci_read_once(job, exporting, slot,
+                                               &exported);
     if (job->status == RVG_ERR_INVALID_ARGUMENT &&
         (size_t)job->width * job->height * 4 > job->length) {
         job->length = (size_t)job->width * job->height * 4;
         job->pixels = g_realloc(job->pixels, job->length);
-        job->status = rvg_graphics_device_read_display_at(job->device,
-                                                          head->index,
-                                                          job->pixels,
-                                                          job->length,
-                                                          &job->width,
-                                                          &job->height);
+        job->status = reims_graphics_pci_read_once(job, exporting, slot,
+                                                   &exported);
     }
     reims_graphics_pci_read_damage(job);
     /*
      * WSM (local): what changed goes to the shared memory here, off the
-     * BQL; the read's end copies the same into the console's surface.
+     * BQL; the read's end copies the same into the console's surface. The
+     * GPU's copy is made ready first, under the number the frame takes.
      */
+    if (exporting) {
+        reims_frame_shm_export_end(head->frame_shm, slot,
+                                   job->status == RVG_OK && exported,
+                                   job->status == RVG_OK && job->changed);
+    }
     if (head->frame_shm && job->status == RVG_OK && job->changed) {
         reims_frame_shm_publish(head->frame_shm, job->pixels, job->width,
                                 job->height, job->whole ? NULL : job->bands);

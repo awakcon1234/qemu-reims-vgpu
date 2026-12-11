@@ -17,6 +17,14 @@
  * otherwise, for its heartbeat. A reader that starts wanting frames sets the
  * wake event, which brings the next refresh forward.
  *
+ * GPU frames (the protocol's version 2): where the library copies the frames
+ * it reads into Direct3D 11 textures too (rvg_graphics_device_read_display_
+ * export_at), the read's thread publishes the library's adapter at its first
+ * read, imports the textures a consumer gives (WSM's H.264 encoder), and has
+ * each read while the consumer wants them copy its frame into a free one of
+ * them: one GPU copy more for the read, and none through the CPU for the
+ * consumer.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -25,6 +33,7 @@
 #include "qemu/main-loop.h"
 #include "ui/console.h"
 #include "hw/display/reims-frame-shm.h"
+#include <reims_vgpu.h>
 
 /* The refreshes, as the VNC server's (ui/vnc.c). */
 #define REIMS_FRAME_SHM_REFRESH_BASE 8
@@ -48,6 +57,9 @@ struct ReimsFrameShm {
     DisplayChangeListener dcl;
     bool listening;
     uint64_t refresh_seq; /* seq at the listener's last refresh */
+    /* The read's thread's own (reads run one at a time). */
+    bool gpu_probed;       /* the adapter was asked of the library */
+    uint32_t gpu_imported; /* the generation the library holds, 0: none */
 };
 
 /* The base name in the environment, checked; NULL where none is asked. */
@@ -261,6 +273,130 @@ void reims_frame_shm_publish(ReimsFrameShm *shm, const uint8_t *pixels,
     }
 }
 
+/* Empties the library's export slots of display `display`. */
+static void reims_frame_shm_exports_clear(ReimsFrameShm *shm,
+                                          RvgGraphicsDevice *device,
+                                          uint32_t display)
+{
+    uint32_t i;
+
+    for (i = 0; i < WSM_FRAME_SHM_GPU_SLOTS; i++) {
+        rvg_graphics_device_set_display_export_at(device, display, i, NULL, 0,
+                                                  0, 0);
+    }
+    shm->gpu_imported = 0;
+}
+
+/*
+ * The consumer's textures of generation `gen`, imported into the library's
+ * slots. Their handles, the writer's to close, are closed once imported;
+ * where the consumer replaced them meanwhile (`generation` moved), they are
+ * left to it. Says how in gpu.imported and gpu.import_status.
+ */
+static void reims_frame_shm_import(ReimsFrameShm *shm,
+                                   RvgGraphicsDevice *device,
+                                   uint32_t display, uint32_t gen)
+{
+    WsmFrameShmGpu *g = &shm->header->gpu;
+    HANDLE handles[WSM_FRAME_SHM_GPU_SLOTS];
+    uint32_t width = qatomic_read(&g->width);
+    uint32_t height = qatomic_read(&g->height);
+    uint32_t bind_flags = qatomic_read(&g->bind_flags);
+    RvgStatus status = RVG_OK;
+    uint32_t i;
+
+    reims_frame_shm_exports_clear(shm, device, display);
+    for (i = 0; i < WSM_FRAME_SHM_GPU_SLOTS; i++) {
+        handles[i] = (HANDLE)(uintptr_t)qatomic_read(&g->slots[i].handle);
+    }
+    if (qatomic_read(&g->format) != WSM_FRAME_SHM_GPU_FORMAT) {
+        status = RVG_ERR_INVALID_ARGUMENT;
+    }
+    for (i = 0; i < WSM_FRAME_SHM_GPU_SLOTS && status == RVG_OK; i++) {
+        status = rvg_graphics_device_set_display_export_at(
+            device, display, i, handles[i], width, height, bind_flags);
+    }
+    smp_rmb();
+    if (qatomic_read(&g->generation) != gen) {
+        reims_frame_shm_exports_clear(shm, device, display);
+        return;
+    }
+    for (i = 0; i < WSM_FRAME_SHM_GPU_SLOTS; i++) {
+        if (handles[i]) {
+            CloseHandle(handles[i]);
+        }
+    }
+    if (status != RVG_OK) {
+        reims_frame_shm_exports_clear(shm, device, display);
+        warn_report("reims-graphics-pci: display %u: the GPU frames' textures "
+                    "of %ux%u were refused: %s", display, width, height,
+                    rvg_status_message(status));
+    } else {
+        shm->gpu_imported = gen;
+    }
+    qatomic_set(&g->import_status, (int32_t)status);
+    qatomic_store_release(&g->imported, gen);
+}
+
+bool reims_frame_shm_export_begin(ReimsFrameShm *shm, RvgGraphicsDevice *device,
+                                  uint32_t display, uint32_t *slot)
+{
+    WsmFrameShmGpu *g;
+    uint32_t gen;
+    int taken;
+
+    if (!shm) {
+        return false;
+    }
+    g = &shm->header->gpu;
+    if (!shm->gpu_probed) {
+        uint8_t luid[8];
+
+        shm->gpu_probed = true;
+        if (rvg_graphics_device_adapter_luid(device, luid) == RVG_OK) {
+            memcpy(g->luid, luid, sizeof(luid));
+            qatomic_store_release(&g->caps, WSM_FRAME_SHM_GPU_EXPORTS);
+        }
+    }
+    if (!qatomic_read(&g->caps)) {
+        return false;
+    }
+    gen = qatomic_load_acquire(&g->generation);
+    if (gen == 0) {
+        if (shm->gpu_imported) {
+            reims_frame_shm_exports_clear(shm, device, display);
+            qatomic_set(&g->imported, 0);
+        }
+        return false;
+    }
+    if (gen != qatomic_read(&g->imported)) {
+        reims_frame_shm_import(shm, device, display, gen);
+    }
+    if (shm->gpu_imported != gen ||
+        !reims_frame_shm_gpu_wanted(g, gen, GetTickCount64())) {
+        return false;
+    }
+    taken = reims_frame_shm_slot_take(g);
+    if (taken < 0) {
+        return false;
+    }
+    /* The consumer started replacing the textures: it waits for this slot. */
+    if (qatomic_read(&g->generation) != gen) {
+        reims_frame_shm_slot_done(g, taken, false, 0);
+        return false;
+    }
+    *slot = taken;
+    return true;
+}
+
+void reims_frame_shm_export_end(ReimsFrameShm *shm, uint32_t slot,
+                                bool exported, bool changed)
+{
+    uint64_t frame = qatomic_read(&shm->header->seq) / 2 + (changed ? 1 : 0);
+
+    reims_frame_shm_slot_done(&shm->header->gpu, slot, exported, frame);
+}
+
 void reims_frame_shm_detach(ReimsFrameShm *shm)
 {
     if (!shm || !shm->listening) {
@@ -298,6 +434,17 @@ ReimsFrameShm *reims_frame_shm_new(uint32_t display, QemuConsole *con)
 void reims_frame_shm_publish(ReimsFrameShm *shm, const uint8_t *pixels,
                              uint32_t width, uint32_t height,
                              const ReimsGraphicsDamageBand *bands)
+{
+}
+
+bool reims_frame_shm_export_begin(ReimsFrameShm *shm, RvgGraphicsDevice *device,
+                                  uint32_t display, uint32_t *slot)
+{
+    return false;
+}
+
+void reims_frame_shm_export_end(ReimsFrameShm *shm, uint32_t slot,
+                                bool exported, bool changed)
 {
 }
 

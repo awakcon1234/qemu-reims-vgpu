@@ -16,11 +16,14 @@
 static void test_layout(void)
 {
     g_assert_cmpuint(WSM_FRAME_SHM_MAGIC, ==, 0x4D534657u);
-    g_assert_cmpuint(WSM_FRAME_SHM_VERSION, ==, 1);
+    g_assert_cmpuint(WSM_FRAME_SHM_VERSION, ==, 2);
     g_assert_cmpuint(sizeof(WsmFrameShmRect), ==, 16);
     g_assert_cmpuint(sizeof(WsmFrameShmReader), ==, 16);
     g_assert_cmpuint(sizeof(WsmFrameShmFrame), ==, 4112);
-    g_assert_cmpuint(sizeof(WsmFrameShmHeader), ==, 33152);
+    g_assert_cmpuint(sizeof(WsmFrameShmHeader), ==, 33280);
+    g_assert_cmpuint(WSM_FRAME_SHM_HEADER_SIZE_V1, ==, 33152);
+    g_assert_cmpuint(sizeof(WsmFrameShmGpuSlot), ==, 24);
+    g_assert_cmpuint(sizeof(WsmFrameShmGpu), ==, 128);
     g_assert_cmpuint(offsetof(WsmFrameShmHeader, magic), ==, 0);
     g_assert_cmpuint(offsetof(WsmFrameShmHeader, version), ==, 4);
     g_assert_cmpuint(offsetof(WsmFrameShmHeader, header_size), ==, 8);
@@ -43,6 +46,22 @@ static void test_layout(void)
     g_assert_cmpuint(offsetof(WsmFrameShmHeader, frames), ==, 256);
     g_assert_cmpuint(offsetof(WsmFrameShmHeader, frames[1].rects[2].h), ==,
                      256 + 4112 + 16 + 2 * 16 + 12);
+    g_assert_cmpuint(offsetof(WsmFrameShmHeader, gpu), ==, 33152);
+    g_assert_cmpuint(offsetof(WsmFrameShmHeader, gpu.caps), ==, 33152 + 8);
+    g_assert_cmpuint(offsetof(WsmFrameShmHeader, gpu.imported), ==, 33152 + 12);
+    g_assert_cmpuint(offsetof(WsmFrameShmHeader, gpu.import_status), ==,
+                     33152 + 16);
+    g_assert_cmpuint(offsetof(WsmFrameShmHeader, gpu.consumer_pid), ==,
+                     33152 + 24);
+    g_assert_cmpuint(offsetof(WsmFrameShmHeader, gpu.generation), ==,
+                     33152 + 28);
+    g_assert_cmpuint(offsetof(WsmFrameShmHeader, gpu.width), ==, 33152 + 32);
+    g_assert_cmpuint(offsetof(WsmFrameShmHeader, gpu.bind_flags), ==,
+                     33152 + 44);
+    g_assert_cmpuint(offsetof(WsmFrameShmHeader, gpu.active_ms), ==,
+                     33152 + 48);
+    g_assert_cmpuint(offsetof(WsmFrameShmHeader, gpu.slots[2].handle), ==,
+                     33152 + 56 + 2 * 24 + 16);
     g_assert_cmpuint(WSM_FRAME_SHM_PIXELS_OFFSET, ==, 65536);
     g_assert_cmpuint(WSM_FRAME_SHM_SIZE, ==, 65536ull + 4096 * 2160 * 4);
 }
@@ -90,7 +109,20 @@ static void test_init(void)
     m.h->seq = 41; /* the last one stopped in a frame */
     m.h->frames[3].seq = 40;
     m.h->frames[3].flags = 0;
+    m.h->gpu.caps = WSM_FRAME_SHM_GPU_EXPORTS;
+    m.h->gpu.generation = 5;
+    m.h->gpu.imported = 5;
+    m.h->gpu.consumer_pid = 77;
+    m.h->gpu.slots[1].state = WSM_FRAME_SHM_SLOT_READY;
+    m.h->gpu.slots[1].handle = 0x1234;
     reims_frame_shm_init(m.h, 0, 99, 7000);
+    /* The last writer's textures were its own: none, and the adapter asked. */
+    g_assert_cmpuint(m.h->gpu.caps, ==, 0);
+    g_assert_cmpuint(m.h->gpu.generation, ==, 0);
+    g_assert_cmpuint(m.h->gpu.imported, ==, 0);
+    g_assert_cmpuint(m.h->gpu.slots[1].state, ==, WSM_FRAME_SHM_SLOT_FREE);
+    g_assert_cmpuint(m.h->gpu.slots[1].handle, ==, 0);
+    g_assert_cmpuint(m.h->gpu.consumer_pid, ==, 77);
     g_assert_cmpuint(m.h->seq, ==, 42);
     g_assert_cmpuint(m.h->frames[3].seq, ==, 0);
     g_assert_cmpuint(m.h->frames[3].flags, ==, WSM_FRAME_SHM_FRAME_WHOLE);
@@ -236,6 +268,70 @@ static void test_reader_active(void)
     m.h->readers[0].pid = 0;
     g_assert_false(reims_frame_shm_reader_active(m.h, 0, 10000));
     shm_free(&m);
+}
+
+/*
+ * The writer takes a free slot first, then a READY one that is not the
+ * newest; never a slot the consumer reads, nor the newest frame. A read
+ * that exported nothing frees its slot.
+ */
+static void test_gpu_slots(void)
+{
+    WsmFrameShmGpu g = { 0 };
+    int a, b, c;
+
+    a = reims_frame_shm_slot_take(&g);
+    g_assert_cmpint(a, ==, 0);
+    reims_frame_shm_slot_done(&g, a, true, 10);
+    g_assert_cmpuint(g.slots[0].state, ==, WSM_FRAME_SHM_SLOT_READY);
+    g_assert_cmpuint(g.slots[0].frame, ==, 10);
+    b = reims_frame_shm_slot_take(&g);
+    g_assert_cmpint(b, ==, 1);
+    reims_frame_shm_slot_done(&g, b, true, 11);
+    c = reims_frame_shm_slot_take(&g);
+    g_assert_cmpint(c, ==, 2);
+    reims_frame_shm_slot_done(&g, c, false, 12);
+    g_assert_cmpuint(g.slots[2].state, ==, WSM_FRAME_SHM_SLOT_FREE);
+    c = reims_frame_shm_slot_take(&g);
+    g_assert_cmpint(c, ==, 2);
+    reims_frame_shm_slot_done(&g, c, true, 12);
+
+    /* The consumer reads frame 12; frame 11 is not the newest READY one. */
+    g.slots[2].state = WSM_FRAME_SHM_SLOT_READING;
+    a = reims_frame_shm_slot_take(&g);
+    g_assert_cmpint(a, ==, 0);
+    reims_frame_shm_slot_done(&g, a, true, 13);
+    /* READY: 0 (13, newest) and 1 (11); READING: 2. */
+    b = reims_frame_shm_slot_take(&g);
+    g_assert_cmpint(b, ==, 1);
+    /* WRITING 1, READY 0 (newest), READING 2: none to take. */
+    g_assert_cmpint(reims_frame_shm_slot_take(&g), ==, -1);
+    reims_frame_shm_slot_done(&g, b, true, 14);
+    g.slots[2].state = WSM_FRAME_SHM_SLOT_READY;
+    /* The newest is 1 (14): 0 (13) or 2 (12) may go. */
+    a = reims_frame_shm_slot_take(&g);
+    g_assert_true(a == 0 || a == 2);
+}
+
+static void test_gpu_wanted(void)
+{
+    WsmFrameShmGpu g = { 0 };
+
+    g.consumer_pid = 5;
+    g.generation = 3;
+    g.imported = 3;
+    g.active_ms = 9500;
+    g_assert_true(reims_frame_shm_gpu_wanted(&g, 3, 10000));
+    g_assert_false(reims_frame_shm_gpu_wanted(&g, 3, 10500)); /* idle */
+    g_assert_false(reims_frame_shm_gpu_wanted(&g, 0, 10000));
+    g.import_status = 1;
+    g_assert_false(reims_frame_shm_gpu_wanted(&g, 3, 10000)); /* refused */
+    g.import_status = 0;
+    g.imported = 2;
+    g_assert_false(reims_frame_shm_gpu_wanted(&g, 3, 10000)); /* not yet */
+    g.imported = 3;
+    g.consumer_pid = 0;
+    g_assert_false(reims_frame_shm_gpu_wanted(&g, 3, 10000));
 }
 
 /* ------ A writer and a reader at once ------ */
@@ -427,6 +523,8 @@ int main(int argc, char **argv)
     g_test_add_func("/reims-frame-shm/rects-overflow", test_rects_overflow);
     g_test_add_func("/reims-frame-shm/write", test_write);
     g_test_add_func("/reims-frame-shm/reader-active", test_reader_active);
+    g_test_add_func("/reims-frame-shm/gpu-slots", test_gpu_slots);
+    g_test_add_func("/reims-frame-shm/gpu-wanted", test_gpu_wanted);
     g_test_add_func("/reims-frame-shm/race", test_race);
     return g_test_run();
 }

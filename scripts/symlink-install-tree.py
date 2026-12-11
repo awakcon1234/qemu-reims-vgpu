@@ -29,6 +29,15 @@ for source, dest in json.loads(out).items():
         os.symlink(source, bundle_dest)
     except BaseException as e:
         if not isinstance(e, OSError) or e.errno != errno.EEXIST:
+            # WSM (local): Windows without Developer Mode refuses symbolic
+            # links to an unprivileged user. The bundle (QEMU run from the
+            # build directory) then holds copies of the files there now, and
+            # none of those the build makes later: an install is unaffected.
+            if os.name == 'nt' and isinstance(e, OSError):
+                if os.path.isfile(source):
+                    import shutil
+                    shutil.copy2(source, bundle_dest)
+                continue
             if os.name == 'nt':
                 print('Please enable Developer Mode to support soft link '
                       'without Administrator permission')

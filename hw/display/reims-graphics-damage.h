@@ -14,6 +14,9 @@
  * REIMS_GRAPHICS_DAMAGE_BLOCK pixels. Only those rectangles are copied and
  * reported.
  *
+ * The file also holds the rule by which a read of a display is skipped
+ * (reims_graphics_read_skipped).
+ *
  * All of it is inline, with no dependency on QEMU's device model, so that
  * tests/unit/test-reims-graphics-damage.c holds it on any host.
  *
@@ -148,6 +151,24 @@ static inline bool reims_graphics_damage(const uint8_t *a, size_t a_stride,
         }
     }
     return any;
+}
+
+/*
+ * Whether a display needs no read at `now_ms`: its last read ended well
+ * (`known`), the display's serial (rvg_graphics_device_display_serial_at)
+ * is the one taken before that read and counts the display's changes (it
+ * is not 0), and that read started less than `max_age_ms` ago. A clock
+ * that went back reads.
+ */
+static inline bool reims_graphics_read_skipped(bool known,
+                                               uint64_t read_serial,
+                                               int64_t read_ms,
+                                               uint64_t serial,
+                                               int64_t now_ms,
+                                               int64_t max_age_ms)
+{
+    return known && serial != 0 && serial == read_serial &&
+           now_ms >= read_ms && now_ms - read_ms < max_age_ms;
 }
 
 #endif /* HW_DISPLAY_REIMS_GRAPHICS_DAMAGE_H */

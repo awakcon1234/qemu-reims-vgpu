@@ -273,7 +273,8 @@ typedef struct ReimsGraphicsHead {
  * guest had shown it 25 ms after the key.
  */
 #define REIMS_GRAPHICS_PCI_KICK_DELAY_MS 2
-#define REIMS_GRAPHICS_PCI_KICK_SPACING_MS 8
+/* WSM (local): 4 ms, under a 120 Hz guest's 8.3 ms between presents. */
+#define REIMS_GRAPHICS_PCI_KICK_SPACING_MS 4
 
 struct ReimsGraphicsPCIState {
     PCIDevice parent_obj;

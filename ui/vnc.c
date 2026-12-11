@@ -66,7 +66,12 @@
  * (10-20 frames a second), and after a quiet moment it took up to 3 s for the
  * first change to show. Idle back-off stops at 100 ms.
  */
-#define VNC_REFRESH_INTERVAL_BASE 16
+/*
+ * WSM (local): 8 ms, for a guest display at up to 120 Hz (reims-vgpu's
+ * DISPLAY_RATE): at 16 ms a 120 Hz guest's frames after a quiet moment were
+ * read at 60 Hz until a changed frame chained the next read.
+ */
+#define VNC_REFRESH_INTERVAL_BASE 8
 #define VNC_REFRESH_INTERVAL_INC  10
 #define VNC_REFRESH_INTERVAL_MAX  100
 static const struct timeval VNC_REFRESH_STATS = { 0, 500000 };

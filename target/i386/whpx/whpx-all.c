@@ -59,6 +59,8 @@
 static bool is_modern_os = true;
 static bool whpx_msr_exits_available = true;
 static bool whpx_forward_startup_ipis;
+/* vCPU 0 made early by whpx_get_supported_cpuid, kept for whpx_init_vcpu. */
+static bool whpx_vcpu0_premade;
 
 static const WHV_REGISTER_NAME whpx_register_names[] = {
 
@@ -1499,7 +1501,6 @@ uint32_t whpx_get_supported_cpuid(uint32_t func, uint32_t idx, int reg)
     WHV_CPUID_OUTPUT output = {};
     uint32_t eax, ebx, ecx, edx;
     uint32_t cpu_index = 0;
-    bool temp_cpu = true;
     HRESULT hr;
 
     /* Legacy OSes don't have WHvGetVirtualProcessorCpuidOutput */
@@ -1507,12 +1508,20 @@ uint32_t whpx_get_supported_cpuid(uint32_t func, uint32_t idx, int reg)
         return whpx_get_supported_cpuid_legacy(func, idx, reg);
     }
 
-    hr = whp_dispatch.WHvCreateVirtualProcessor(
-        whpx_global.partition, cpu_index, 0);
-
-    /* This means that the CPU already exists... */
-    if (FAILED(hr)) {
-        temp_cpu = false;
+    /*
+     * Ask vCPU 0, made here if it isn't yet and then kept for whpx_init_vcpu
+     * (whpx_vcpu0_premade): Hyper-V on Windows 10 19045 (Ryzen 5 3500U,
+     * Xeon E5-2640 v3, i5-13600KF reports) refuses to make vCPU 0 again
+     * once it was made and deleted in the same partition (hr=80070057,
+     * "Failed to create a virtual processor"), so the runtime never started.
+     */
+    if (!whpx_vcpu0_premade) {
+        hr = whp_dispatch.WHvCreateVirtualProcessor(
+            whpx_global.partition, cpu_index, 0);
+        /* Failing means that the CPU already exists... */
+        if (SUCCEEDED(hr)) {
+            whpx_vcpu0_premade = true;
+        }
     }
 
     hr = whp_dispatch.WHvGetVirtualProcessorCpuidOutput(whpx_global.partition,
@@ -1520,13 +1529,6 @@ uint32_t whpx_get_supported_cpuid(uint32_t func, uint32_t idx, int reg)
 
     if (FAILED(hr)) {
         abort();
-    }
-
-    if (temp_cpu) {
-        hr = whp_dispatch.WHvDeleteVirtualProcessor(whpx_global.partition, cpu_index);
-        if (FAILED(hr)) {
-            abort();
-        }
     }
 
     eax = output.Eax;
@@ -3023,8 +3025,14 @@ int whpx_init_vcpu(CPUState *cpu)
 
     vcpu = g_new0(AccelCPUState, 1);
 
-    hr = whp_dispatch.WHvCreateVirtualProcessor(
-        whpx->partition, cpu->cpu_index, 0);
+    if (cpu->cpu_index == 0 && whpx_vcpu0_premade) {
+        /* Made by whpx_get_supported_cpuid for its question. */
+        whpx_vcpu0_premade = false;
+        hr = S_OK;
+    } else {
+        hr = whp_dispatch.WHvCreateVirtualProcessor(
+            whpx->partition, cpu->cpu_index, 0);
+    }
     if (FAILED(hr)) {
         error_report("WHPX: Failed to create a virtual processor,"
                      " hr=%08lx", hr);

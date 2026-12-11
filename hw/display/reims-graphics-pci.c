@@ -161,6 +161,7 @@
 #include "reims-graphics-pci-prefault.h"
 #include "reims-pointer.h"
 #include "reims-graphics-damage.h"
+#include "reims-frame-shm.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include <reims_vgpu.h>
@@ -266,6 +267,11 @@ typedef struct ReimsGraphicsHead {
     int64_t read_ms;        /* when it started, on QEMU_CLOCK_REALTIME */
     uint8_t *pixels;        /* the last read's buffer, kept for the next */
     size_t pixels_length;
+    /*
+     * WSM (local): the display's frames in shared memory, for WSM
+     * (reims-frame-shm.c), or NULL. Made at realize, written by the reads.
+     */
+    ReimsFrameShm *frame_shm;
 } ReimsGraphicsHead;
 
 /*
@@ -2559,6 +2565,14 @@ static int reims_graphics_pci_do_read(void *opaque)
                                                           &job->height);
     }
     reims_graphics_pci_read_damage(job);
+    /*
+     * WSM (local): what changed goes to the shared memory here, off the
+     * BQL; the read's end copies the same into the console's surface.
+     */
+    if (head->frame_shm && job->status == RVG_OK && job->changed) {
+        reims_frame_shm_publish(head->frame_shm, job->pixels, job->width,
+                                job->height, job->whole ? NULL : job->bands);
+    }
     WITH_QEMU_LOCK_GUARD(&s->read_lock) {
         head->read_running = false;
         qemu_cond_broadcast(&s->read_ended);
@@ -2871,6 +2885,8 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
              * screendump holds (monitor_cleanup).
              */
             qemu_console_hw_update_done(head->con);
+            /* WSM (local): its listener goes with the console. */
+            reims_frame_shm_detach(head->frame_shm);
             qemu_graphic_console_close(head->con);
             head->con = NULL;
             head->surface = NULL;
@@ -2896,6 +2912,9 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
         g_free(head->pixels);
         head->pixels = NULL;
         head->pixels_length = 0;
+        /* WSM (local): no read writes the shared memory any more. */
+        reims_frame_shm_free(head->frame_shm);
+        head->frame_shm = NULL;
     }
     reims_graphics_routes_close(s);
     if (s->doorbell_added) {
@@ -3730,6 +3749,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
                                         reims_graphics_pci_read_bound, head);
         head->con = qemu_graphic_console_create(
             DEVICE(dev), i, &reims_graphics_pci_console_ops, head);
+        /* WSM (local): where WSM asks for the frames in shared memory. */
+        head->frame_shm = reims_frame_shm_new(i, head->con);
     }
     s->vm_state = qemu_add_vm_change_state_handler(
         reims_graphics_pci_vm_state_change, s);

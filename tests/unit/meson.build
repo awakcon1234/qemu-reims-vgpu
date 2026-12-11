@@ -36,6 +36,9 @@ tests = {
   # WSM (local): all code tested by test-reims-graphics-damage is inside
   # hw/display/reims-graphics-damage.h
   'test-reims-graphics-damage': [],
+  # WSM (local): all code tested by test-reims-frame-shm is inside
+  # hw/display/reims-frame-shm.h and hw/display/wsm-frame-shm.h
+  'test-reims-frame-shm': [],
   'test-div128': [],
   'test-shift128': [],
   'test-mul64': [],

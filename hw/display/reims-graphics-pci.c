@@ -160,6 +160,7 @@
 #endif
 #include "reims-graphics-pci-prefault.h"
 #include "reims-pointer.h"
+#include "reims-graphics-damage.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include <reims_vgpu.h>
@@ -2441,33 +2442,43 @@ typedef struct ReimsGraphicsReadJob {
     uint32_t width;
     uint32_t height;
     RvgStatus status;
-    bool changed; /* WSM (local): differs from what the console shows */
+    /*
+     * WSM (local): how the frame differs from what the console shows
+     * (reims-graphics-damage.h). `whole`: all of it counts, the console
+     * having no surface of its size. Otherwise bands[i] is band i's changed
+     * columns, and `changed` whether any band has some.
+     */
+    bool changed;
+    bool whole;
+    ReimsGraphicsDamageBand *bands;
 } ReimsGraphicsReadJob;
 
 /*
- * WSM (local), on the read's thread: whether the frame read differs from
- * the console's surface, the last frame read. Only the read's end writes
- * the surface, after this, and reads run one at a time.
+ * WSM (local), on the read's thread: how the frame read differs from the
+ * console's surface, the last frame read. Only the read's end writes the
+ * surface, after this, and reads run one at a time.
  */
-static bool reims_graphics_pci_read_changed(ReimsGraphicsReadJob *job)
+static void reims_graphics_pci_read_damage(ReimsGraphicsReadJob *job)
 {
     DisplaySurface *surface = job->head->surface;
-    size_t stride = (size_t)job->width * 4;
-    uint32_t y;
 
-    if (job->status != RVG_OK || !surface ||
-        surface_width(surface) != job->width ||
+    job->whole = false;
+    job->changed = false;
+    if (job->status != RVG_OK) {
+        return;
+    }
+    if (!surface || surface_width(surface) != job->width ||
         surface_height(surface) != job->height) {
-        return true;
+        job->whole = true;
+        job->changed = true;
+        return;
     }
-    for (y = 0; y < job->height; y++) {
-        if (memcmp((uint8_t *)surface_data(surface) +
-                   (size_t)y * surface_stride(surface),
-                   job->pixels + y * stride, stride)) {
-            return true;
-        }
-    }
-    return false;
+    job->bands = g_new(ReimsGraphicsDamageBand,
+                       reims_graphics_damage_bands(job->height));
+    job->changed = reims_graphics_damage(surface_data(surface),
+                                         surface_stride(surface),
+                                         job->pixels, (size_t)job->width * 4,
+                                         job->width, job->height, job->bands);
 }
 
 /*
@@ -2526,7 +2537,7 @@ static int reims_graphics_pci_do_read(void *opaque)
                                                           &job->width,
                                                           &job->height);
     }
-    job->changed = reims_graphics_pci_read_changed(job);
+    reims_graphics_pci_read_damage(job);
     WITH_QEMU_LOCK_GUARD(&s->read_lock) {
         head->read_running = false;
         qemu_cond_broadcast(&s->read_ended);
@@ -2562,14 +2573,46 @@ static void reims_graphics_pci_read_done_bh(void *opaque)
             surface = qemu_create_displaysurface(job->width, job->height);
             head->surface = surface;
             qemu_console_set_surface(head->con, surface);
+            /* WSM (local): a new surface takes the whole frame. */
+            job->whole = true;
         }
-        /* The pixels have the surface's size and pixman's x8r8g8b8 layout. */
-        for (y = 0; y < job->height; y++) {
-            memcpy((uint8_t *)surface_data(surface) +
-                   (size_t)y * surface_stride(surface),
-                   job->pixels + y * stride, stride);
+        /*
+         * The pixels have the surface's size and pixman's x8r8g8b8 layout.
+         * WSM (local): only what changed is copied and reported, so a read
+         * that found the frame the console shows costs the main loop and
+         * the VNC server nothing, and a small change little.
+         */
+        if (job->whole) {
+            for (y = 0; y < job->height; y++) {
+                memcpy((uint8_t *)surface_data(surface) +
+                       (size_t)y * surface_stride(surface),
+                       job->pixels + y * stride, stride);
+            }
+            qemu_console_update_full(head->con);
+        } else if (job->changed) {
+            uint32_t bands = reims_graphics_damage_bands(job->height);
+            uint32_t band;
+
+            for (band = 0; band < bands; band++) {
+                uint32_t x0 = job->bands[band].x0;
+                uint32_t x1 = job->bands[band].x1;
+                uint32_t y0 = band * REIMS_GRAPHICS_DAMAGE_BAND;
+                uint32_t y1 = MIN(y0 + REIMS_GRAPHICS_DAMAGE_BAND,
+                                  job->height);
+
+                if (x1 <= x0) {
+                    continue;
+                }
+                for (y = y0; y < y1; y++) {
+                    memcpy((uint8_t *)surface_data(surface) +
+                           (size_t)y * surface_stride(surface) +
+                           (size_t)x0 * 4,
+                           job->pixels + y * stride + (size_t)x0 * 4,
+                           (size_t)(x1 - x0) * 4);
+                }
+                qemu_console_update(head->con, x0, y0, x1 - x0, y1 - y0);
+            }
         }
-        qemu_console_update_full(head->con);
     }
     /*
      * WSM (local): a new frame goes out now, not at the next refresh,
@@ -2581,6 +2624,7 @@ static void reims_graphics_pci_read_done_bh(void *opaque)
     g_free(head->pixels);
     head->pixels = job->pixels;
     head->pixels_length = job->length;
+    g_free(job->bands);
     g_free(job);
     /*
      * The update gfx_update asked for, if one did, read or not: an update

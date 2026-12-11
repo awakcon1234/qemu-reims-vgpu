@@ -31,6 +31,9 @@ tests = {
   'test-reims-pointer': [],
   # all code tested by test-whpx-mmio is inside target/i386/whpx/whpx-mmio.h
   'test-whpx-mmio': [],
+  # WSM (local): all code tested by test-reims-graphics-damage is inside
+  # hw/display/reims-graphics-damage.h
+  'test-reims-graphics-damage': [],
   'test-div128': [],
   'test-shift128': [],
   'test-mul64': [],
